@@ -2,3 +2,7 @@
 *.log
 .DS_Store
 node_modules/
+cc-instruction-*.md
+P5-BUILD-GUIDE.md
+social-posts.md
+upwork-portfolio.md

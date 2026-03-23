@@ -105,12 +105,25 @@
     {
       "parameters": {
         "method": "POST",
-        "url": "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent",
+        "url": "https://api.anthropic.com/v1/messages",
         "authentication": "genericCredentialType",
         "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "anthropic-version",
+              "value": "2023-06-01"
+            },
+            {
+              "name": "content-type",
+              "value": "application/json"
+            }
+          ]
+        },
         "sendBody": true,
         "specifyBody": "json",
-        "jsonBody": "={{ JSON.stringify({ contents: [{ parts: [{ text: $json.fullPrompt }] }], generationConfig: { temperature: 0.7, maxOutputTokens: 100 } }) }}"
+        "jsonBody": "{\n  \"model\": \"claude-haiku-4-5-20251001\",\n  \"max_tokens\": 300,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"You are a helpful SMS assistant. Keep replies under 160 characters when possible.\\n\\nConversation history:\\n{{ $('Build Context Prompt').item.json.contextPrompt }}\\n\\nNew message: {{ $('Parse Incoming').item.json.body }}\\n\\nReply concisely:\"\n    }\n  ]\n}"
       },
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
@@ -120,13 +133,13 @@
       "credentials": {
         "httpHeaderAuth": {
           "id": "PLACEHOLDER",
-          "name": "Gemini API Key"
+          "name": "Anthropic Claude API"
         }
       }
     },
     {
       "parameters": {
-        "jsCode": "// Parse AI response — Provider-Agnostic\n// PROVIDER SWAP GUIDE:\n//   To switch from Gemini to Claude:\n//     1. AI Generate Reply node: Change URL to https://api.anthropic.com/v1/messages\n//     2. AI Generate Reply node: Change credential to \"Anthropic Claude API\"\n//     3. Uncomment CLAUDE section below, comment out GEMINI section\n//   To switch from Gemini to OpenAI:\n//     1. AI Generate Reply node: Change URL to https://api.openai.com/v1/chat/completions\n//     2. AI Generate Reply node: Change credential to OpenAI API key\n//     3. Uncomment OPENAI section below, comment out GEMINI section\n\nconst response = $input.first().json;\nconst prevData = $('Parse Incoming').first().json;\n\n// === GEMINI (default) ===\nlet replyText = '';\ntry {\n  replyText = response.candidates[0].content.parts[0].text;\n} catch (e) {\n  // Gemini parse failed\n}\n\n// === CLAUDE (uncomment when swapping) ===\n// try {\n//   replyText = response.content[0].text;\n// } catch (e) {}\n\n// === OPENAI (uncomment when swapping) ===\n// try {\n//   replyText = response.choices[0].message.content;\n// } catch (e) {}\n\n// Fallback if all parsing fails\nif (!replyText || replyText.trim() === '') {\n  replyText = 'Sorry, I could not process your message. Please try again.';\n}\n\n// Trim to SMS-friendly length (max 320 chars)\nif (replyText.length > 320) {\n  replyText = replyText.substring(0, 317) + '...';\n}\n\nreturn [{\n  json: {\n    ...prevData,\n    aiReply: replyText.trim(),\n    provider: 'gemini',\n    repliedAt: new Date().toISOString()\n  }\n}];"
+        "jsCode": "// Parse AI response — Provider-Agnostic\n// PROVIDER SWAP GUIDE:\n//   To switch providers, update AI Generate Reply node (URL + credential)\n//   AND toggle the active section below:\n//\n//   Gemini:  URL=https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent\n//            Credential=Gemini API Key | Uncomment GEMINI, comment CLAUDE\n//   Claude:  URL=https://api.anthropic.com/v1/messages\n//            Credential=Anthropic Claude API | Uncomment CLAUDE, comment GEMINI\n//   OpenAI:  URL=https://api.openai.com/v1/chat/completions\n//            Credential=OpenAI API Key | Uncomment OPENAI, comment CLAUDE\n\nconst response = $input.first().json;\nconst prevData = $('Parse Incoming').first().json;\n\nlet replyText = '';\n\n// === GEMINI (uncomment when using Gemini) ===\n// try {\n//   replyText = response.candidates[0].content.parts[0].text;\n// } catch (e) {}\n\n// === CLAUDE (active) ===\ntry {\n  replyText = response.content[0].text;\n} catch (e) {}\n\n// === OPENAI (uncomment when using OpenAI) ===\n// try {\n//   replyText = response.choices[0].message.content;\n// } catch (e) {}\n\nif (!replyText || replyText.trim() === '') {\n  replyText = 'Sorry, I could not process your message. Please try again.';\n}\nif (replyText.length > 320) {\n  replyText = replyText.substring(0, 317) + '...';\n}\n\nreturn [{\n  json: {\n    ...prevData,\n    aiReply: replyText.trim(),\n    provider: 'claude',\n    repliedAt: new Date().toISOString()\n  }\n}];"
       },
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
