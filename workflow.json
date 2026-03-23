@@ -1,0 +1,342 @@
+{
+  "name": "SMS AI Assistant",
+  "nodes": [
+    {
+      "parameters": {
+        "event": "sms"
+      },
+      "type": "n8n-nodes-base.twilioTrigger",
+      "typeVersion": 1,
+      "position": [250, 300],
+      "id": "sms-received-001",
+      "name": "SMS Received",
+      "webhookId": "sms-assistant",
+      "credentials": {
+        "twilioApi": {
+          "id": "PLACEHOLDER",
+          "name": "Twilio"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Parse Twilio webhook payload\nconst incoming = $input.first().json;\n\n// Extract key fields\nconst senderPhone = incoming.From || incoming.from || '';\nconst messageBody = (incoming.Body || incoming.body || '').trim();\nconst twilioNumber = incoming.To || incoming.to || '';\nconst messageSid = incoming.MessageSid || incoming.messageSid || '';\n\n// Clean phone number (remove spaces, ensure + prefix)\nconst cleanPhone = senderPhone.replace(/\\s/g, '');\n\n// Validate required fields\nif (!cleanPhone || !messageBody) {\n  throw new Error(`Missing required fields: phone=${cleanPhone}, body=${messageBody}`);\n}\n\nreturn [{\n  json: {\n    senderPhone: cleanPhone,\n    messageBody: messageBody,\n    twilioNumber: twilioNumber,\n    messageSid: messageSid,\n    receivedAt: new Date().toISOString()\n  }\n}];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [470, 300],
+      "id": "parse-incoming-001",
+      "name": "Parse Incoming"
+    },
+    {
+      "parameters": {
+        "operation": "getAll",
+        "sheetName": "SMS Assistant Memory",
+        "returnAll": true,
+        "filters": {
+          "column": "Phone",
+          "value": "={{ $json.senderPhone }}"
+        },
+        "options": {
+          "dataLocationOnSheet": {
+            "rangeDefinition": "detectAutomatically"
+          }
+        }
+      },
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [580, 300],
+      "id": "fetch-history-001",
+      "name": "Fetch Conversation History",
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "PLACEHOLDER",
+          "name": "Google Sheets Trigger account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Build AI prompt with conversation history\nconst parseData = $('Parse Incoming').first().json;\nconst historyRows = $('Fetch Conversation History').all();\n\n// Build conversation history string (last 10 messages)\nlet conversationHistory = '';\nif (historyRows.length > 0) {\n  // Sort by timestamp, take last 10\n  const sorted = historyRows\n    .map(r => r.json)\n    .sort((a, b) => new Date(a.Timestamp) - new Date(b.Timestamp))\n    .slice(-10);\n  \n  conversationHistory = sorted\n    .map(msg => `${msg.Role}: ${msg.Message}`)\n    .join('\\n');\n}\n\n// System prompt\nconst systemPrompt = `You are a helpful, friendly SMS assistant for a small business. \nRules:\n- Keep replies SHORT (under 160 characters when possible, max 320 characters)\n- Be conversational, warm, and helpful\n- If asked about services, provide general helpful info\n- Remember context from the conversation history below\n- If no history, greet the user warmly`;\n\n// Build full prompt\nlet fullPrompt = systemPrompt + '\\n\\n';\nif (conversationHistory) {\n  fullPrompt += 'CONVERSATION HISTORY:\\n' + conversationHistory + '\\n\\n';\n} else {\n  fullPrompt += 'This is a NEW conversation (no history).\\n\\n';\n}\nfullPrompt += 'USER MESSAGE: ' + parseData.messageBody;\n\nreturn [{\n  json: {\n    ...parseData,\n    fullPrompt: fullPrompt,\n    historyCount: historyRows.length,\n    isNewConversation: historyRows.length === 0\n  }\n}];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [800, 300],
+      "id": "build-context-001",
+      "name": "Build Context Prompt"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Rate limit: max 20 messages per phone per day\nconst data = $json;\nconst historyCount = data.historyCount || 0;\n\n// Count today's messages from history\nconst today = new Date().toISOString().split('T')[0];\nconst allHistory = $('Fetch Conversation History').all();\nconst todayCount = allHistory.filter(row => {\n  const ts = row.json.Timestamp || '';\n  return ts.startsWith(today) && row.json.Role === 'user';\n}).length;\n\nconst MAX_DAILY = 20;\n\nif (todayCount >= MAX_DAILY) {\n  // Rate limited — send polite message instead of AI call\n  return [{\n    json: {\n      ...data,\n      rateLimited: true,\n      aiReply: 'You have reached the daily message limit (20). Please try again tomorrow!',\n      repliedAt: new Date().toISOString()\n    }\n  }];\n}\n\n// Not rate limited — proceed to AI\nreturn [{\n  json: {\n    ...data,\n    rateLimited: false\n  }\n}];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [910, 300],
+      "id": "rate-limit-check-001",
+      "name": "Rate Limit Check"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.rateLimited }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1020, 300],
+      "id": "rate-limited-001",
+      "name": "Rate Limited?"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ contents: [{ parts: [{ text: $json.fullPrompt }] }], generationConfig: { temperature: 0.7, maxOutputTokens: 100 } }) }}"
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1240, 400],
+      "id": "ai-generate-reply-001",
+      "name": "AI Generate Reply",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "PLACEHOLDER",
+          "name": "Gemini API Key"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Parse AI response — Provider-Agnostic\n// PROVIDER SWAP GUIDE:\n//   To switch from Gemini to Claude:\n//     1. AI Generate Reply node: Change URL to https://api.anthropic.com/v1/messages\n//     2. AI Generate Reply node: Change credential to \"Anthropic Claude API\"\n//     3. Uncomment CLAUDE section below, comment out GEMINI section\n//   To switch from Gemini to OpenAI:\n//     1. AI Generate Reply node: Change URL to https://api.openai.com/v1/chat/completions\n//     2. AI Generate Reply node: Change credential to OpenAI API key\n//     3. Uncomment OPENAI section below, comment out GEMINI section\n\nconst response = $input.first().json;\nconst prevData = $('Parse Incoming').first().json;\n\n// === GEMINI (default) ===\nlet replyText = '';\ntry {\n  replyText = response.candidates[0].content.parts[0].text;\n} catch (e) {\n  // Gemini parse failed\n}\n\n// === CLAUDE (uncomment when swapping) ===\n// try {\n//   replyText = response.content[0].text;\n// } catch (e) {}\n\n// === OPENAI (uncomment when swapping) ===\n// try {\n//   replyText = response.choices[0].message.content;\n// } catch (e) {}\n\n// Fallback if all parsing fails\nif (!replyText || replyText.trim() === '') {\n  replyText = 'Sorry, I could not process your message. Please try again.';\n}\n\n// Trim to SMS-friendly length (max 320 chars)\nif (replyText.length > 320) {\n  replyText = replyText.substring(0, 317) + '...';\n}\n\nreturn [{\n  json: {\n    ...prevData,\n    aiReply: replyText.trim(),\n    provider: 'gemini',\n    repliedAt: new Date().toISOString()\n  }\n}];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1460, 400],
+      "id": "parse-ai-reply-001",
+      "name": "Parse AI Reply"
+    },
+    {
+      "parameters": {
+        "operation": "send",
+        "from": "={{ $('Parse Incoming').first().json.twilioNumber }}",
+        "to": "={{ $json.senderPhone }}",
+        "message": "={{ $json.aiReply }}"
+      },
+      "type": "n8n-nodes-base.twilio",
+      "typeVersion": 1,
+      "position": [1680, 300],
+      "id": "send-sms-reply-001",
+      "name": "Send SMS Reply",
+      "credentials": {
+        "twilioApi": {
+          "id": "PLACEHOLDER",
+          "name": "Twilio"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Prepare 2 rows for conversation log\n// Handle both normal flow (via Parse AI Reply) and rate-limited flow (via Rate Limit Check)\nlet data;\ntry {\n  data = $('Parse AI Reply').first().json;\n} catch (e) {\n  data = $('Rate Limit Check').first().json;\n}\n\nconst userRow = {\n  Phone: data.senderPhone,\n  Role: 'user',\n  Message: data.messageBody,\n  Timestamp: data.receivedAt\n};\n\nconst assistantRow = {\n  Phone: data.senderPhone,\n  Role: 'assistant',\n  Message: data.aiReply,\n  Timestamp: data.repliedAt\n};\n\nreturn [\n  { json: userRow },\n  { json: assistantRow }\n];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1900, 300],
+      "id": "prepare-log-001",
+      "name": "Prepare Log Entries"
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "sheetName": "SMS Assistant Memory",
+        "columns": {
+          "mappingMode": "autoMapInputData"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [2120, 300],
+      "id": "log-conversation-001",
+      "name": "Log Conversation",
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "PLACEHOLDER",
+          "name": "Google Sheets Trigger account"
+        }
+      }
+    },
+    {
+      "parameters": {},
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [250, 550],
+      "id": "error-monitor-001",
+      "name": "Error Monitor"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Log error for monitoring\nconst error = $input.first().json;\nconst errorLog = {\n  workflow: 'SMS AI Assistant',\n  errorMessage: error.execution?.error?.message || 'Unknown error',\n  timestamp: new Date().toISOString(),\n  lastNode: error.execution?.lastNodeExecuted || 'Unknown'\n};\n\nconsole.log('SMS ASSISTANT ERROR:', JSON.stringify(errorLog));\n\nreturn [{ json: errorLog }];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [470, 550],
+      "id": "log-error-001",
+      "name": "Log Error"
+    }
+  ],
+  "connections": {
+    "SMS Received": {
+      "main": [
+        [
+          {
+            "node": "Parse Incoming",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse Incoming": {
+      "main": [
+        [
+          {
+            "node": "Fetch Conversation History",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch Conversation History": {
+      "main": [
+        [
+          {
+            "node": "Build Context Prompt",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Context Prompt": {
+      "main": [
+        [
+          {
+            "node": "Rate Limit Check",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Rate Limit Check": {
+      "main": [
+        [
+          {
+            "node": "Rate Limited?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Rate Limited?": {
+      "main": [
+        [
+          {
+            "node": "Send SMS Reply",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "AI Generate Reply",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "AI Generate Reply": {
+      "main": [
+        [
+          {
+            "node": "Parse AI Reply",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse AI Reply": {
+      "main": [
+        [
+          {
+            "node": "Send SMS Reply",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send SMS Reply": {
+      "main": [
+        [
+          {
+            "node": "Prepare Log Entries",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare Log Entries": {
+      "main": [
+        [
+          {
+            "node": "Log Conversation",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Error Monitor": {
+      "main": [
+        [
+          {
+            "node": "Log Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "tags": [],
+  "pinData": {}
+}
